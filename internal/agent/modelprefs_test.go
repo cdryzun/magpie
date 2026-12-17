@@ -55,23 +55,31 @@ func TestModelNameAndLevelsReachAgentFiles(t *testing.T) {
 	if len(ms) != 1 || ms[0]["id"] != "relay/glm-4.6" || ms[0]["name"] != "GLM · Relay" {
 		t.Fatalf("pi models.json: %v", ms)
 	}
+	type cxModel struct {
+		Slug       string `json:"slug"`
+		Name       string `json:"display_name"`
+		Visibility string `json:"visibility"`
+		Efforts    []struct {
+			Effort string `json:"effort"`
+		} `json:"supported_reasoning_levels"`
+	}
 	var cx struct {
-		Models []struct {
-			Slug    string `json:"slug"`
-			Name    string `json:"display_name"`
-			Efforts []struct {
-				Effort string `json:"effort"`
-			} `json:"supported_reasoning_levels"`
-		} `json:"models"`
+		Models []cxModel `json:"models"`
 	}
 	if err := json.Unmarshal([]byte(readFile(codexCat)), &cx); err != nil {
 		t.Fatal(err)
 	}
-	if len(cx.Models) != 1 || cx.Models[0].Slug != "relay/glm-4.6" || cx.Models[0].Name != "GLM · Relay" {
-		t.Fatalf("codex catalog: %+v", cx.Models)
+	var listed []cxModel
+	for _, m := range cx.Models {
+		if m.Visibility != "hide" {
+			listed = append(listed, m)
+		}
+	}
+	if len(listed) != 1 || listed[0].Slug != "relay/glm-4.6" || listed[0].Name != "GLM · Relay" {
+		t.Fatalf("codex catalog (listed): %+v (all: %+v)", listed, cx.Models)
 	}
 	var levels []string
-	for _, e := range cx.Models[0].Efforts {
+	for _, e := range listed[0].Efforts {
 		levels = append(levels, e.Effort)
 	}
 	// and Ultra after them, which Codex sends as high (pingqipai3 on X),

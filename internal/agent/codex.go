@@ -326,9 +326,10 @@ func codexIn(at place) *Agent {
 	// first 100, which is all the Codex app reads (codexcat.Fit).
 	list := func() []byte {
 		// with the bare slugs of a ChatGPT account's own models, which the
-		// reset after a takeover sets the model back to
-		// (codexcat.WithBareSlugs)
-		return codexcat.WithBareSlugs(codexcat.CatalogUsedAudio(magpieModels(at.list("codex")), get("model_reasoning_effort"), usage.CodexUsed(), codexAudioAt(at)))
+		// reset after a takeover sets the model back to (codexcat.WithBareSlugs),
+		// and hidden fallbacks for bare slugs Codex queries on startup
+		// (codexcat.WithInternalSlugs, #10487)
+		return codexcat.WithInternalSlugs(codexcat.WithBareSlugs(codexcat.CatalogUsedAudio(magpieModels(at.list("codex")), get("model_reasoning_effort"), usage.CodexUsed(), codexAudioAt(at))))
 	}
 	ownList := func() []byte {
 		cur, _ := edit.Read(catalogPath)

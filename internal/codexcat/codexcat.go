@@ -1029,24 +1029,16 @@ func Keep(cur, b []byte) []byte {
 	return out
 }
 
-// WithBareSlugs adds to magpie's list for Codex, hidden, a copy of each
-// listed entry of a ChatGPT account's own model (codex/<slug>) under its
-// bare slug, where the list has none. Out of the account's allowance
-// magpie takes Codex over and names this list, and at the reset sets the
-// model back to the bare slug and names the Codex app's own list again.
-// The app keeps the app-server it started: one started during the
-// takeover (its "退出并重新打开" asks for that) holds this list, and named
-// the model it lacks "Custom" from the reset on (realLemonawa on X,
-// #3843). Hidden, the picker offers it once. b is returned as it was when
-// there is nothing to add or it can't be read.
-func WithBareSlugs(b []byte) []byte {
-	var l struct {
-		Models []map[string]any `json:"models"`
-	}
+type catalogDoc struct {
+	Models []map[string]any `json:"models"`
+}
+
+func decodeCatalog(b []byte) (catalogDoc, map[string]bool, int, bool) {
+	var l catalogDoc
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	if d.Decode(&l) != nil {
-		return b
+		return l, nil, 0, false
 	}
 	have := make(map[string]bool, len(l.Models))
 	last := 0
@@ -1059,18 +1051,99 @@ func WithBareSlugs(b []byte) []byte {
 			}
 		}
 	}
+	return l, have, last, true
+}
+
+// bareCodexSlug extracts the bare slug from a ChatGPT account's model id in
+// magpie's catalog: direct (codex/<slug>) or cascaded from another magpie
+// (<upstream>/codex/<slug>). direct reports whether the prefix is local.
+func bareCodexSlug(slug string) (bare string, direct, ok bool) {
+	if b, matched := strings.CutPrefix(slug, "codex/"); matched {
+		if b != "" && !strings.Contains(b, "/") {
+			return b, true, true
+		}
+		return "", false, false
+	}
+	if up, b, matched := strings.Cut(slug, "/codex/"); matched {
+		if up != "" && b != "" && !strings.Contains(b, "/") {
+			return b, false, true
+		}
+	}
+	return "", false, false
+}
+
+// WithBareSlugs adds to magpie's list for Codex, hidden, a copy of each
+// listed entry of a ChatGPT account's own model (codex/<slug>, or
+// <upstream>/codex/<slug> from a cascaded magpie) under its bare slug,
+// where the list has none. Direct codex/<slug> entries take precedence
+// over cascaded ones. Out of the account's allowance magpie takes Codex
+// over and names this list, and at the reset sets the model back to the
+// bare slug and names the Codex app's own list again. The app keeps the
+// app-server it started: one started during the takeover (its "退出并重新打开"
+// asks for that) holds this list, and named the model it lacks "Custom"
+// from the reset on (realLemonawa on X, #3843). Hidden, the picker offers
+// it once. b is returned as it was when there is nothing to add or it
+// can't be read.
+func WithBareSlugs(b []byte) []byte {
+	l, have, last, ok := decodeCatalog(b)
+	if !ok {
+		return b
+	}
 	n := len(l.Models)
-	for _, e := range l.Models[:n] {
-		slug, _ := e["slug"].(string)
-		bare, ok := strings.CutPrefix(slug, "codex/")
-		if v, _ := e["visibility"].(string); !ok || bare == "" || have[bare] || v == "hide" {
+	add := func(wantDirect bool) {
+		for _, e := range l.Models[:n] {
+			slug, _ := e["slug"].(string)
+			bare, direct, matched := bareCodexSlug(slug)
+			if v, _ := e["visibility"].(string); !matched || direct != wantDirect || have[bare] || v == "hide" {
+				continue
+			}
+			last++
+			twin := maps.Clone(e)
+			twin["slug"], twin["visibility"], twin["priority"] = bare, "hide", last
+			l.Models = append(l.Models, twin)
+			have[bare] = true
+		}
+	}
+	add(true)
+	add(false)
+	if len(l.Models) == n {
+		return b
+	}
+	out, err := json.MarshalIndent(l, "", " ")
+	if err != nil {
+		return b
+	}
+	return out
+}
+
+// codexInternalSlugs are bare slugs Codex queries internally during
+// session_init / thread/resume even when model_catalog_json replaces its
+// built-in catalog and no ChatGPT account model is listed (#10487).
+var codexInternalSlugs = []string{"gpt-5.6-luna"}
+
+// WithInternalSlugs ensures Codex's internally-queried bare slugs exist in
+// magpie's catalog as hidden entries so Codex does not log "Unknown model"
+// warnings when no local or cascaded codex/<slug> entry supplied them.
+// Returns b as it was when empty, unreadable, or already complete.
+func WithInternalSlugs(b []byte) []byte {
+	l, have, last, ok := decodeCatalog(b)
+	if !ok || len(l.Models) == 0 {
+		return b
+	}
+	n := len(l.Models)
+	var own map[string]map[string]any
+	var ownLoaded bool
+	for _, slug := range codexInternalSlugs {
+		if have[slug] {
 			continue
 		}
+		if !ownLoaded {
+			own = CacheEntries()
+			ownLoaded = true
+		}
 		last++
-		twin := maps.Clone(e)
-		twin["slug"], twin["visibility"], twin["priority"] = bare, "hide", last
-		l.Models = append(l.Models, twin)
-		have[bare] = true
+		l.Models = append(l.Models, hiddenInternalEntry(own, slug, last))
+		have[slug] = true
 	}
 	if len(l.Models) == n {
 		return b
@@ -1080,6 +1153,33 @@ func WithBareSlugs(b []byte) []byte {
 		return b
 	}
 	return out
+}
+
+func hiddenInternalEntry(own map[string]map[string]any, slug string, priority int) map[string]any {
+	work := settings.Load().ForAgent("codex")
+	autoReview := AutoReviewModel()
+	v1 := V1()
+	made := func() *model {
+		e := madeEntry(own, catalog.Model{ID: slug, Name: slug}, priority, work, autoReview, v1, "", false)
+		e.Visibility = "hide"
+		return e
+	}
+	if raw := own[slug]; raw != nil {
+		name, _ := raw["display_name"].(string)
+		if name == "" {
+			name = slug
+		}
+		e := ownEntry(raw, slug, name, priority)
+		e["visibility"] = "hide"
+		complete(e, made)
+		return e
+	}
+	raw, _ := json.Marshal(made())
+	var m map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	_ = d.Decode(&m)
+	return m
 }
 
 // datedSuffix is a snapshot's date after a model's id (-2026-09-14,
